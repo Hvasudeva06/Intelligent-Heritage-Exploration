@@ -9,7 +9,7 @@ Enforces node-level boundaries, guardrails, and anti-hallucination directives.
 
 import os
 import logging
-from typing import Optional, List, Dict, Tuple
+from typing import Optional, List, Dict, Tuple, TypedDict, Any
 from dotenv import load_dotenv
 
 import math
@@ -21,6 +21,7 @@ from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, BaseMessage
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langgraph.graph import StateGraph, START, END
 from sqlalchemy.orm import Session
 
 from app.models import Prompt, HeritageSite, Node
@@ -323,34 +324,48 @@ def format_retrieved_context(docs: List[Document]) -> str:
     return "\n\n".join(sections)
 
 
-async def run_rag_chat(
-    site_id: int,
-    node_id: Optional[int],
-    message: str,
-    history: List,
-    db: Session,
-    language_instruction: Optional[str] = None,
-) -> str:
-    """
-    Executes grounded AI chat pipeline for Humsafar (SHREE):
-    1. Fetches curated site-level prompt from the `prompts` table for the explored site.
-    2. Fetches curated node-level prompt from the `prompts` table for the scanned QR spot (if any).
-    3. Retrieves all monuments/spots at this site for complete spatial awareness.
-    4. Retrieves supplemental semantic chunks from the site's vector store.
-    5. Assembles a grounded system prompt ensuring Shree speaks strictly about the active heritage site.
-    6. Invokes LLM.
-    """
+_FAST_PATH_GREETINGS_RE = re.compile(
+    r"^(hi|hello|hey|namaste|namaskar|thanks|thank you|thx|ok|okay|bye|goodbye|good morning|good afternoon|good evening)[!.?\s]*$",
+    re.IGNORECASE,
+)
+
+
+class RagGraphState(TypedDict):
+    """State passed across the 3 + 1 node LangGraph RAG pipeline."""
+    site_id: int
+    node_id: Optional[int]
+    message: str
+    history: List[Any]
+    db: Any
+    language_instruction: Optional[str]
+    site_name: str
+    node_name: str
+    location_header: str
+    context_blocks: List[str]
+    retrieved_context: str
+    needs_retrieval: bool
+    raw_reply: str
+    final_reply: str
+
+
+async def _load_context_node(state: RagGraphState) -> Dict[str, Any]:
+    """Node 1: Load curated site/node context from DB and classify whether vector retrieval is needed."""
+    db: Session = state["db"]
+    site_id = state["site_id"]
+    node_id = state.get("node_id")
+    message = (state.get("message") or "").strip()
+
     site = db.query(HeritageSite).filter(HeritageSite.id == site_id).first()
     site_name = site.name if site else f"Site #{site_id}"
 
-    # 1. Fetch site-level curated prompt from database
+    # 1. Fetch site-level curated prompt
     site_prompt = db.query(Prompt).filter(
         Prompt.site_id == site_id,
-        Prompt.node_id == None
+        Prompt.node_id == None,
     ).first()
     site_prompt_content = site_prompt.content.strip() if site_prompt and site_prompt.content else ""
 
-    # 2. Fetch node-level curated prompt from database (when user scanned a QR code at a spot)
+    # 2. Fetch node-level curated prompt
     node_prompt_content = ""
     node_name = "General Site Entrance"
     node = None
@@ -360,40 +375,36 @@ async def run_rag_chat(
             node_name = node.name
         node_prompt = db.query(Prompt).filter(
             Prompt.site_id == site_id,
-            Prompt.node_id == node_id
+            Prompt.node_id == node_id,
         ).first()
         if node_prompt and node_prompt.content:
             node_prompt_content = node_prompt.content.strip()
         elif node and node.description:
             node_prompt_content = node.description.strip()
 
-    # 3. List of all spots at this site for spatial context
+    # 3. Spatial spots summary
     all_nodes = db.query(Node).filter(Node.site_id == site_id).order_by(Node.sequence_order).all()
-    spots_list = []
-    for n in all_nodes:
-        spots_list.append(f"- Spot #{n.sequence_order}: {n.name}" + (f" ({n.description})" if n.description else ""))
+    spots_list = [
+        f"- Spot #{n.sequence_order}: {n.name}" + (f" ({n.description})" if n.description else "")
+        for n in all_nodes
+    ]
     spots_summary = "\n".join(spots_list)
 
-    # 4. Supplemental site details from HeritageSite columns
+    # 4. Supplemental site facts
     facts = []
     if site:
-        if site.summary: facts.append(f"Summary: {site.summary}")
-        if site.history: facts.append(f"History: {site.history}")
-        if site.fun_facts: facts.append(f"Fun Facts: {site.fun_facts}")
-        if site.helpline_number: facts.append(f"Helpline: {site.helpline_number}")
+        if site.summary:
+            facts.append(f"Summary: {site.summary}")
+        if site.history:
+            facts.append(f"History: {site.history}")
+        if site.fun_facts:
+            facts.append(f"Fun Facts: {site.fun_facts}")
+        if site.helpline_number:
+            facts.append(f"Helpline: {site.helpline_number}")
     site_facts_text = "\n".join(facts)
 
-    # 5. Retrieve supplemental knowledge chunks via vector search
-    retrieved_context = ""
-    try:
-        vectorstore = get_or_build_site_vectorstore(db, site_id)
-        retrieved_docs = vectorstore.similarity_search(query=message, k=3)
-        retrieved_context = format_retrieved_context(retrieved_docs)
-    except Exception as exc:
-        logger.warning(f"[RAG] Vector retrieval failed ({exc})")
-
-    # 6. Assemble context blocks
-    context_blocks = []
+    # 5. Assemble base context blocks
+    context_blocks: List[str] = []
     if site_prompt_content:
         context_blocks.append(f"=== HERITAGE SITE CONTEXT ({site_name.upper()}) ===\n{site_prompt_content}")
     elif site_facts_text:
@@ -408,12 +419,6 @@ async def run_rag_chat(
     if site_facts_text and site_prompt_content:
         context_blocks.append(f"=== HISTORICAL FACTS & DETAILS ===\n{site_facts_text}")
 
-    if retrieved_context and retrieved_context != "No specific database documents retrieved.":
-        context_blocks.append(f"=== ADDITIONAL RETRIEVED KNOWLEDGE ===\n{retrieved_context}")
-
-    full_heritage_context = "\n\n".join(context_blocks)
-
-    # 7. Build system prompt
     if node:
         location_header = (
             f"The visitor has scanned the QR code at: {node_name} (Stop #{node.sequence_order}) within {site_name}. "
@@ -425,9 +430,51 @@ async def run_rag_chat(
             f"You are guiding them through this heritage site as a whole."
         )
 
+    # Conditional decision: skip vector search for simple greetings/acknowledgments
+    needs_retrieval = bool(message) and not bool(_FAST_PATH_GREETINGS_RE.match(message))
+
+    return {
+        "site_name": site_name,
+        "node_name": node_name,
+        "location_header": location_header,
+        "context_blocks": context_blocks,
+        "retrieved_context": "",
+        "needs_retrieval": needs_retrieval,
+    }
+
+
+def _route_after_context(state: RagGraphState) -> str:
+    """Conditional edge: run vector retrieval for substantive queries, or skip to generation for greetings."""
+    return "retrieve_knowledge" if state.get("needs_retrieval", True) else "generate_response"
+
+
+async def _retrieve_knowledge_node(state: RagGraphState) -> Dict[str, Any]:
+    """Node 2: Retrieve supplemental semantic chunks from the site's vector store."""
+    retrieved_context = ""
+    try:
+        vectorstore = get_or_build_site_vectorstore(state["db"], state["site_id"])
+        retrieved_docs = vectorstore.similarity_search(query=state["message"], k=3)
+        retrieved_context = format_retrieved_context(retrieved_docs)
+    except Exception as exc:
+        logger.warning(f"[RAG] Vector retrieval failed ({exc})")
+    return {"retrieved_context": retrieved_context}
+
+
+async def _generate_response_node(state: RagGraphState) -> Dict[str, Any]:
+    """Node 3: Build grounded system prompt + history and invoke the LLM."""
+    site_name = state["site_name"]
+    context_blocks = list(state.get("context_blocks") or [])
+    retrieved_context = state.get("retrieved_context", "")
+
+    if retrieved_context and retrieved_context != "No specific database documents retrieved.":
+        context_blocks.append(f"=== ADDITIONAL RETRIEVED KNOWLEDGE ===\n{retrieved_context}")
+
+    full_heritage_context = "\n\n".join(context_blocks)
+    language_instruction = state.get("language_instruction")
     lang_line = f"\nLANGUAGE DIRECTIVE: {language_instruction}\n" if language_instruction else ""
+
     system_prompt = f"""You are SHREE, the official, engaging AI heritage guide of HUMSAFAR.{lang_line}
-{location_header}
+{state["location_header"]}
 
 {full_heritage_context}
 
@@ -439,10 +486,8 @@ STRICT OPERATIONAL RULES:
 5. Tone & Format: Be warm, descriptive, and conversational (3 to 5 sentences maximum). Do NOT use markdown asterisks (**), hashtags (#), or bullet points — use plain natural speech only.
 """
 
-    # 8. Assemble LangChain messages (System + History + Current Query)
     messages: List[BaseMessage] = [SystemMessage(content=system_prompt)]
-
-    for turn in history:
+    for turn in state.get("history") or []:
         role = turn.role.lower() if hasattr(turn, "role") else turn.get("role", "").lower()
         content = turn.content if hasattr(turn, "content") else turn.get("content", "")
         if not content:
@@ -452,9 +497,89 @@ STRICT OPERATIONAL RULES:
         elif role in ("assistant", "ai", "bot"):
             messages.append(AIMessage(content=content))
 
-    messages.append(HumanMessage(content=message))
+    messages.append(HumanMessage(content=state["message"]))
 
-    # 9. Invoke LLM
     llm = get_llm(temperature=0.2)
     response = await llm.ainvoke(messages)
-    return response.content.strip()
+    return {"raw_reply": (response.content or "").strip()}
+
+
+async def _final_guardrail_node(state: RagGraphState) -> Dict[str, Any]:
+    """Node 4 (+1 Guardrail): Enforce plain-speech formatting, non-empty fallback, and prompt-leak protection."""
+    site_name = state.get("site_name") or "this heritage site"
+    text = (state.get("raw_reply") or "").strip()
+
+    # Fallback if LLM returned empty text
+    if not text or "=== HERITAGE SITE CONTEXT" in text or "STRICT OPERATIONAL RULES:" in text:
+        text = (
+            f"Namaste! I am SHREE, your heritage guide for {site_name}. "
+            f"Please ask me about the history, architecture, or spots around {site_name}."
+        )
+        return {"final_reply": text}
+
+    # Strip disallowed markdown (asterisks, hashtags, bullet prefixes) per Rule 5
+    text = re.sub(r"\*\*|\*", "", text)
+    text = re.sub(r"#+\s*", "", text)
+    text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    return {"final_reply": text}
+
+
+_rag_graph = None
+
+
+def get_rag_graph():
+    """Returns the compiled 3 + 1 node LangGraph workflow (compiled once and reused)."""
+    global _rag_graph
+    if _rag_graph is None:
+        builder = StateGraph(RagGraphState)
+        builder.add_node("load_context", _load_context_node)
+        builder.add_node("retrieve_knowledge", _retrieve_knowledge_node)
+        builder.add_node("generate_response", _generate_response_node)
+        builder.add_node("final_guardrail", _final_guardrail_node)
+
+        builder.add_edge(START, "load_context")
+        builder.add_conditional_edges(
+            "load_context",
+            _route_after_context,
+            {
+                "retrieve_knowledge": "retrieve_knowledge",
+                "generate_response": "generate_response",
+            },
+        )
+        builder.add_edge("retrieve_knowledge", "generate_response")
+        builder.add_edge("generate_response", "final_guardrail")
+        builder.add_edge("final_guardrail", END)
+
+        _rag_graph = builder.compile()
+    return _rag_graph
+
+
+async def run_rag_chat(
+    site_id: int,
+    node_id: Optional[int],
+    message: str,
+    history: List,
+    db: Session,
+    language_instruction: Optional[str] = None,
+) -> str:
+    """
+    Executes grounded AI chat pipeline for Humsafar (SHREE) via a 3 + 1 node LangGraph:
+    1. load_context: loads site/node prompts & classifies query
+    2. retrieve_knowledge (conditional): vector search for substantive queries
+    3. generate_response: invokes LLM with grounded prompt & history
+    4. final_guardrail (+1): enforces plain-speech formatting and safety guardrails
+    """
+    graph = get_rag_graph()
+    result = await graph.ainvoke(
+        {
+            "site_id": site_id,
+            "node_id": node_id,
+            "message": message,
+            "history": history,
+            "db": db,
+            "language_instruction": language_instruction,
+        }
+    )
+    return result["final_reply"]

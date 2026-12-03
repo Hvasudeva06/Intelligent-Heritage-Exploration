@@ -165,6 +165,46 @@ class TestLangChainRAG(unittest.TestCase):
         import asyncio
         asyncio.run(self._async_test_rag_chat())
 
+    @patch("app.services.rag.get_llm")
+    @patch("app.services.rag.get_or_build_site_vectorstore")
+    async def _async_test_rag_chat_greeting_skips_retrieval(self, mock_vs, mock_get_llm):
+        mock_llm_inst = MagicMock()
+        mock_llm_inst.ainvoke = AsyncMock(
+            return_value=AIMessage(content="**Namaste!** #Welcome\n- How can I help you at IIIT Sonepat?")
+        )
+        mock_get_llm.return_value = mock_llm_inst
+
+        reply = await run_rag_chat(
+            site_id=1,
+            node_id=1,
+            message="Namaste!",
+            history=[],
+            db=self.db,
+        )
+
+        # Conditional edge should skip vector retrieval for greetings
+        mock_vs.assert_not_called()
+        mock_llm_inst.ainvoke.assert_called_once()
+        # Final guardrail node should strip markdown formatting
+        self.assertNotIn("**", reply)
+        self.assertNotIn("#", reply)
+        self.assertNotIn("- ", reply)
+        self.assertIn("Namaste!", reply)
+
+    def test_run_rag_chat_greeting_fast_path_and_guardrail(self):
+        import asyncio
+        asyncio.run(self._async_test_rag_chat_greeting_skips_retrieval())
+
+    def test_langgraph_has_3_plus_1_nodes(self):
+        from app.services.rag import get_rag_graph
+
+        graph = get_rag_graph()
+        node_names = set(graph.get_graph().nodes.keys()) - {"__start__", "__end__"}
+        self.assertEqual(
+            node_names,
+            {"load_context", "retrieve_knowledge", "generate_response", "final_guardrail"},
+        )
+
     def test_resolve_chat_site_and_node_mismatched_site_id(self):
         """Verify that a valid node_id corrects any mismatched site_id."""
         from app.routers.chat import resolve_chat_site_and_node
